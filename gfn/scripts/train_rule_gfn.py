@@ -6,6 +6,11 @@ Methods
   gfn       trajectory balance; on-policy samples plus replay of its own successes
   gfn_demo  the same, plus replay of the solutions found by the exhaustive search
   bc        imitation: maximum likelihood on the search solutions (same network)
+  bc_self   imitation that also explores: maximum likelihood on the solutions given plus the
+            ones its own samples found (same samples and reward checks as gfn_demo)
+
+With --given random or simplest, each training task shows only one of its solutions, and
+gfn_demo and bc_self replay it together with the ones they find.
 
 Evaluation is exact, not sampled: P(solve) is the summed probability of all solutions of the
 length the search found, so 1/P(solve) is the expected number of trajectories.
@@ -35,6 +40,20 @@ G.R._selections = lru_cache(maxsize=1500)(_selections.__wrapped__)
 G.R._properties = lru_cache(maxsize=1500)(_properties.__wrapped__)
 
 
+def complexity(program):
+    """Description length proxy: table entries, then name length."""
+    return sum(op.count(":") for op, _ in program), sum(len(rule) for _, rule in program)
+
+
+def pick_given(index, programs, how):
+    """Positions of the solutions a training task shows. Same for every method and seed."""
+    if how == "all":
+        return list(range(len(programs)))
+    if how == "simplest":
+        return [min(range(len(programs)), key=lambda i: complexity(programs[i]))]
+    return [random.Random(f"given {index}").randrange(len(programs))]
+
+
 def load(path):
     data = ARCLoader(train=True).data
     items = [x for f in glob.glob(f"{path}/*.json") for x in json.load(open(f))]
@@ -49,7 +68,7 @@ def load(path):
 def load_synthetic(path):
     """Tasks from make_tasks.py. Their grids come from tasks outside the solved set, so no fold sees held-out grids."""
     items = [x for f in sorted(glob.glob(f"{path}/*.json")) for x in json.load(open(f))]
-    return [{"index": -1 - i, "task": G.Task(x["train"], cache=2), "ids": [[G.encode(*a) for a in p] for p in x["programs"]]}
+    return [{"index": -1 - i, "task": G.Task(x["train"], cache=2), "programs": [(p, 0) for p in x["programs"]], "ids": [[G.encode(*a) for a in p] for p in x["programs"]]}
             for i, x in enumerate(items)]
 
 
@@ -68,7 +87,7 @@ def evaluate(policy, x):
     votes = np.bincount(x["prediction"], lp)
     return {"index": x["index"], "depth": x["depth"], "p": float(lp.sum()), "top1": bool(votes.argmax() == x["correct_prediction"]),
             "effective": float(lp.sum() ** 2 / max((lp ** 2).sum(), 1e-300)), "n_programs": len(lp), "n_demos": len(x["task"].targets),
-            "cost_first": x["cost_first"], "cost_total": x["cost_total"], "search_top1": x["search_top1"]}
+            "cost_first": x["cost_first"], "cost_total": x["cost_total"], "search_top1": x["search_top1"], "probs": [float(f"{v:.4g}") for v in lp]}
 
 
 def uniform(x):
@@ -88,12 +107,14 @@ def uniform(x):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--method", choices=["gfn", "gfn_demo", "bc"], default="gfn_demo")
+    p.add_argument("--method", choices=["gfn", "gfn_demo", "bc", "bc_self"], default="gfn_demo")
     p.add_argument("--solutions", default="../data/rule_solutions")
+    p.add_argument("--given", choices=["all", "random", "simplest"], default="all", help="solutions shown per training task")
     p.add_argument("--fold", type=int, default=0)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--steps", type=int, default=2000)
     p.add_argument("--batch", type=int, default=32)
+    p.add_argument("--replay", type=int, default=1, help="replay batches per step")
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--explore", type=float, default=0.1)
     p.add_argument("--synthetic", help="folder with generated tasks, mixed half and half with the real ones")
@@ -116,6 +137,9 @@ def main():
     opt = torch.optim.AdamW([{"params": [q for q in policy.parameters() if id(q) not in ids]}, {"params": z, "lr": 3 * a.lr}],
                             lr=a.lr, weight_decay=1e-2)
     synthetic = load_synthetic(a.synthetic) if a.synthetic else []
+    for x in train + synthetic:
+        x["given"] = [x["ids"][i] for i in pick_given(x["index"], [q for q, _ in x["programs"]], a.given)]
+    replay_found = a.given != "all" and a.method in ("gfn_demo", "bc_self")
 
     def draw():
         k = a.batch // 2 if synthetic else 0
@@ -130,7 +154,8 @@ def main():
             xs = draw()
             tasks = [x["task"] for x in xs]
             progs, log_pf, log_r = G.rollout(policy, tasks, explore=a.explore)
-            loss = loss + G.tb_loss(policy, tasks, log_pf, log_r).mean()
+            if a.method != "bc_self":
+                loss = loss + G.tb_loss(policy, tasks, log_pf, log_r).mean()
             for x, prog, r in zip(xs, progs, log_r.tolist()):
                 window.append(r > G.LOG_REWARD_FAIL)
                 if window[-1]:
@@ -140,13 +165,16 @@ def main():
             xs = rng.choices(pool, k=a.batch) if pool else []
             progs = [list(rng.choice(list(found[x["index"]]))) for x in xs]
         else:
-            xs = draw()
-            progs = [rng.choice(x["ids"]) for x in xs]
+            xs = [x for _ in range(a.replay) for x in draw()]
+            progs = [rng.choice(x["given"]) for x in xs]
+            if replay_found:  # uniform over the distinct solutions known so far
+                known = [list(dict.fromkeys([*map(tuple, x["given"]), *found[x["index"]]])) for x in xs]
+                progs = [list(rng.choice(k)) for k in known]
         if xs:
             tasks = [x["task"] for x in xs]
             _, log_pf, log_r = G.rollout(policy, tasks, progs)
             assert (log_r > G.LOG_REWARD_FAIL).all()
-            loss = loss + (-log_pf.mean() if a.method == "bc" else G.tb_loss(policy, tasks, log_pf, log_r).mean())
+            loss = loss + (-log_pf.mean() if a.method.startswith("bc") else G.tb_loss(policy, tasks, log_pf, log_r).mean())
         opt.zero_grad()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(policy.parameters(), 10.0)
@@ -155,6 +183,7 @@ def main():
             row = {"step": step, "seconds": round(time.time() - start), "loss": float(loss), "sampled_success": float(np.mean(window or [0])),
                    "train_tasks_found": sum(bool(found[x["index"]]) for x in train), "held": [evaluate(policy, x) for x in held]}
             if step == a.steps:
+                row["found"] = {x["index"]: len(found[x["index"]]) for x in train}
                 row["train"] = [evaluate(policy, x) for x in train]
                 row["held_uniform"] = [uniform(x) for x in held]
             window = []
