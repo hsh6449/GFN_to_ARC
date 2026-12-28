@@ -147,7 +147,17 @@ The `config.py` file provides a central location for modifying default settings,
 | `TASKNUM`               | ARC Task problem index                       | 178             |
 | `ACTIONNUM`             | Number of actions in the environment         | 5               |
 | `WANDB_USE`             | Enable WandB logging                         | True            |
+| `FORWARD_DIST`          | How the sampled action is scored in the loss (see below) | `geometric` |
+| `REPLAY_STEPS`          | Replay updates every 200 episodes            | 50              |
 | `REPLAY_BUFFER_CAPACITY`| Maximum size of the replay buffer            | 10000           |
+
+`FORWARD_DIST` options. Both geometric options pick `a = argmin_i X_i` with `X_i ~ Geometric(p_i)`:
+
+- `geometric`: exact probability that the argmin is `a`, as the trajectory balance loss requires.
+- `geometric_paper`: `Geometric(p_a)` pmf at the sampled step count `X_a`, as in Algorithm 1 of the paper. On-policy only.
+- `categorical`: plain categorical policy.
+
+Earlier versions evaluated the pmf at the action index instead of `X_a`. `gfn/scripts/revalidate_task179.py --variant legacy` reproduces that behaviour for comparison.
 
 ---
 

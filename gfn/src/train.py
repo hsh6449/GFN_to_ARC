@@ -64,7 +64,8 @@ def initialize_model(env, num_actions, batch_size, device, args):
         forward_policy=forward_policy,
         backward_policy=None,
         total_flow=torch.nn.parameter.Parameter(torch.tensor(1.0).to(device)),
-        env=env, device=device, env_style=args.env_mode, num_actions=num_actions, ep_len=args.ep_len
+        env=env, device=device, env_style=args.env_mode, num_actions=num_actions, ep_len=args.ep_len,
+        forward_dist=CONFIG["FORWARD_DIST"]
     ).to(device)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.0001)
@@ -94,21 +95,45 @@ def update_on_policy(model, optimizer, scheduler, state, info, args):
     return log
 
 
+def add_to_replay(replay_buffer, final_state, log):
+    """Store one sampled trajectory, detached from the graph that produced it."""
+    reward = compute_reward_with_penalty(log.traj, log.rewards[-1])
+    replay_buffer.add(
+        final_state.detach(),
+        [int(a) for a in log.actions],
+        [float(reward)],
+        [float(p) for p in log.fwd_probs],
+        [float(p) for p in log.back_probs],
+        log.policy_states,
+    )
+
+
 def update_off_policy(model, optimizer, scheduler, replay_buffer, batch_size, args):
     """Perform an off-policy training update."""
     if len(replay_buffer) < batch_size:
         return  # Skip if not enough data in buffer
 
-    states, actions, rewards, log_probs, back_probs, trajs = replay_buffer.batch_sample(batch_size)
-    loss, _, _ = trajectory_balance_loss(
-        model.total_flow, rewards, log_probs, back_probs
-    )
+    _, actions, rewards, _, _, states = replay_buffer.batch_sample(batch_size)
+
+    # Score the stored actions with the current policy. The stored log-probs carry
+    # no gradient and belong to the policy that collected the trajectory.
+    losses = []
+    for traj_states, traj_actions, reward in zip(states, actions, rewards):
+        steps = [model.forward_probs(s, model.mask, sample=False, action=a)
+                 for s, a in zip(traj_states, traj_actions)]
+        fwd_probs, back_probs = zip(*steps)
+        loss, _, _ = trajectory_balance_loss(
+            model.total_flow, reward[-1], list(fwd_probs), list(back_probs)
+        )
+        losses.append(loss)
+    loss = torch.stack(losses).mean()
 
     optimizer.zero_grad()
     loss.backward()
     torch.nn.utils.clip_grad_norm_(model.parameters(), 0.5)
     optimizer.step()
-    scheduler.step()
+    # scheduler.step()
+    optimizer.zero_grad()
 
 
 def evaluate_model(model, env, num_samples=100, epoch=0, prob_index=178, subtask = 0):
@@ -144,10 +169,10 @@ def train_model(num_epochs, batch_size, device, env_mode, prob_index, num_action
             if use_offpolicy:
                 result = model.sample_states(state, info, return_log=True, batch_size=1)
                 log = result[1]
-                rewards = compute_reward_with_penalty(log.traj, log.rewards[-1])
-                replay_buffer.add(log.traj, log.actions, rewards, log.fwd_probs, log.back_probs)
+                add_to_replay(replay_buffer, result[0], log)
                 if step % 200 == 0:
-                    update_off_policy(model, optimizer, scheduler, replay_buffer, batch_size, args)
+                    for _ in range(CONFIG["REPLAY_STEPS"]):
+                        update_off_policy(model, optimizer, scheduler, replay_buffer, batch_size, args)
             else:
                 log = update_on_policy(model, optimizer, scheduler, state, info, args)
 

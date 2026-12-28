@@ -38,6 +38,9 @@ class Log:
 
         self._tstate = []
         
+        # Full-size states each action was taken from; needed to re-score replayed actions
+        self.policy_states = []
+
         self._traj.append(s0)
         self._tstate.append(tstate)
 

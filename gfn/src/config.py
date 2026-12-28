@@ -27,7 +27,14 @@ CONFIG = {
     "WANDB_USE": True,  # Enable W&B logging
     "FILENAME": "geometric_10,5_taskg_rscale10_178",  # Log file name
 
+    # Forward policy:
+    #   "geometric"        argmin of per-action Geometric samples, scored with its exact probability
+    #   "geometric_paper"  same sampler, scored as in the paper's Algorithm 1 (on-policy only)
+    #   "categorical"      plain categorical policy
+    "FORWARD_DIST": "geometric",
+
     # Replay buffer settings
+    "REPLAY_STEPS": 50,  # Replay updates every 200 environment episodes
     "REPLAY_BUFFER_CAPACITY": 10000,  # Maximum capacity of the replay buffer
 
     # Reward threshold settings
