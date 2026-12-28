@@ -95,10 +95,11 @@ def update_on_policy(model, optimizer, scheduler, state, info, args):
     return log
 
 
-def add_to_replay(replay_buffer, final_state, log):
-    """Store one sampled trajectory, detached from the graph that produced it."""
+def add_to_replay(replay_buffer, final_state, log, demo=False):
+    """Store one trajectory, detached from the graph that produced it."""
     reward = compute_reward_with_penalty(log.traj, log.rewards[-1])
-    replay_buffer.add(
+    add = replay_buffer.add_demo if demo else replay_buffer.add
+    add(
         final_state.detach(),
         [int(a) for a in log.actions],
         [float(reward)],
@@ -108,12 +109,30 @@ def add_to_replay(replay_buffer, final_state, log):
     )
 
 
+def preload_demos(model, env, replay_buffer, demos, options):
+    """
+    Put known action sequences into the buffer before training. Rewards and states
+    come from running them in the environment, so demos are treated like any other
+    trajectory. Sequences that earn no reward are skipped.
+    """
+    kept = 0
+    for actions in demos:
+        state, info = env.reset(options=options)
+        with torch.no_grad():
+            final, log = model.sample_states(state, info, batch_size=1, actions_to_follow=actions)
+        if float(log.rewards[-1]) > 0:
+            add_to_replay(replay_buffer, final, log, demo=True)
+            kept += 1
+    print(f"Preloaded {kept} of {len(demos)} demonstrations")
+
+
 def update_off_policy(model, optimizer, scheduler, replay_buffer, batch_size, args):
     """Perform an off-policy training update."""
     if len(replay_buffer) < batch_size:
         return  # Skip if not enough data in buffer
 
-    _, actions, rewards, _, _, states = replay_buffer.batch_sample(batch_size)
+    batch = replay_buffer.sample(batch_size, CONFIG["REPLAY_SAMPLING"], CONFIG["DEMO_FRACTION"])
+    _, actions, rewards, _, _, states = zip(*batch)
 
     # Score the stored actions with the current policy. The stored log-probs carry
     # no gradient and belong to the policy that collected the trajectory.
@@ -123,7 +142,7 @@ def update_off_policy(model, optimizer, scheduler, replay_buffer, batch_size, ar
                  for s, a in zip(traj_states, traj_actions)]
         fwd_probs, back_probs = zip(*steps)
         loss, _, _ = trajectory_balance_loss(
-            model.total_flow, reward[-1], list(fwd_probs), list(back_probs)
+            model.total_flow, torch.tensor(reward[-1], device=model.device), list(fwd_probs), list(back_probs)
         )
         losses.append(loss)
     loss = torch.stack(losses).mean()
@@ -160,6 +179,11 @@ def train_model(num_epochs, batch_size, device, env_mode, prob_index, num_action
     model, optimizer, scheduler = initialize_model(env, num_actions, batch_size, device, args)
 
     replay_buffer = ReplayBuffer(capacity=CONFIG["REPLAY_BUFFER_CAPACITY"], device=device) if use_offpolicy else None
+    if use_offpolicy and CONFIG["DEMO_PATH"]:
+        with open(CONFIG["DEMO_PATH"]) as f:
+            demos = json.load(f)  # list of action-index sequences for this task
+        preload_demos(model, env, replay_buffer, demos,
+                      {"prob_index": prob_index, "adaptation": True, "subprob_index": sub_task})
 
     for epoch in range(num_epochs):
         state, info = env.reset(options={"prob_index": prob_index, "adaptation": True, "subprob_index": sub_task})

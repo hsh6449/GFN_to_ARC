@@ -32,6 +32,7 @@ import train as T
 from config import CONFIG
 from gflow.gflownet_target import FORWARD_DISTS, argmin_geometric_log_probs
 from gflow.utils import seed_everything
+from policy_target import EnhancedMLPForwardPolicy
 from replay_buffer import ReplayBuffer
 
 TASK, SUBMIT, EP_LEN = 178, 4, 10
@@ -83,11 +84,14 @@ def legacy_logit_to_pf(model):
     return logit_to_pf
 
 
-def build(variant, crop=True):
+def build(variant, crop=True, hidden=None, lr=0.0001):
     CONFIG["FORWARD_DIST"] = variant if variant in FORWARD_DISTS else "geometric"
     env = T.initialize_env("entire", TASK, ARCLoader())
     args = argparse.Namespace(ep_len=EP_LEN, env_mode="entire")
     model, _, _ = T.initialize_model(env, 5, 1, "cpu", args)
+    if hidden:
+        model.forward_policy = EnhancedMLPForwardPolicy(
+            state_dim=30, hidden_dim=hidden, num_actions=5, batch_size=1, embedding_dim=8, ep_len=EP_LEN)
     if crop:
         policy = model.forward_policy
         d, n = policy.embedding_dim, policy.state_dim
@@ -96,8 +100,8 @@ def build(variant, crop=True):
         table = model.forward_policy = TablePolicy(policy, grids_and_moves()[0])
     if variant == "legacy":
         model.logit_to_pf = legacy_logit_to_pf(model)
-    # Learning rate as in initialize_model; fused is the same update, faster on CPU
-    optimizer = torch.optim.AdamW(model.parameters(), lr=0.0001, fused=crop)
+    # Default learning rate as in initialize_model; fused is the same update, faster on CPU
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, fused=crop)
     if crop:
         optimizer.register_step_post_hook(lambda *_: setattr(table, "table", None))
     return env, model, optimizer, args
@@ -118,6 +122,15 @@ def grids_and_moves():
         moves.append(row)
     goal = [i for i, g in enumerate(grids) if np.array_equal(g, start.T)][0]
     return grids, np.array(moves), goal
+
+
+def shortest_solutions(moves, goal, count):
+    """The `count` shortest action sequences that reach the goal and submit it."""
+    found, frontier = [], [(0, [])]
+    while len(found) < count:
+        found += [path + [SUBMIT] for g, path in frontier if g == goal]
+        frontier = [(moves[g, a], path + [a]) for g, path in frontier for a in range(4)]
+    return found[:count]
 
 
 def policy_tables(model, variant, grids):
@@ -185,15 +198,22 @@ def main():
     parser.add_argument("--steps", type=int, default=3000)
     parser.add_argument("--eval_every", type=int, default=250)
     parser.add_argument("--threads", type=int, default=1)
+    parser.add_argument("--hidden", type=int, help="use a small network with this hidden size")
+    parser.add_argument("--lr", type=float, default=0.0001)
+    parser.add_argument("--replay_sampling", choices=["uniform", "prioritized"], default="uniform")
+    parser.add_argument("--demos", type=int, default=0, help="preload this many shortest solutions")
     parser.add_argument("--full", action="store_true", help="keep the uncropped first layer")
     parser.add_argument("--trace", action="store_true", help="print each trajectory")
     parser.add_argument("--out")
     a = parser.parse_args()
     torch.set_num_threads(a.threads)
     seed_everything(a.seed)
-    env, model, optimizer, args = build(a.variant, crop=not a.full)
+    env, model, optimizer, args = build(a.variant, crop=not a.full, hidden=a.hidden, lr=a.lr)
     grids, moves, goal = grids_and_moves()
     buffer = ReplayBuffer(CONFIG["REPLAY_BUFFER_CAPACITY"])
+    CONFIG["REPLAY_SAMPLING"] = a.replay_sampling
+    if a.demos:
+        T.preload_demos(model, env, buffer, shortest_solutions(moves, goal, a.demos), OPTIONS)
     history, start = [], time.time()
     for step in range(a.steps + 1):
         if step % a.eval_every == 0:

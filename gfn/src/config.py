@@ -34,6 +34,9 @@ CONFIG = {
     "FORWARD_DIST": "geometric",
 
     # Replay buffer settings
+    "REPLAY_SAMPLING": "uniform",  # "uniform" or "prioritized" (half of the draws weighted by reward)
+    "DEMO_PATH": None,  # JSON list of action sequences to preload, e.g. [[0, 2, 4], [1, 3, 4]]
+    "DEMO_FRACTION": 0.25,  # Share of replay draws taken from preloaded demonstrations
     "REPLAY_STEPS": 50,  # Replay updates every 200 environment episodes
     "REPLAY_BUFFER_CAPACITY": 10000,  # Maximum capacity of the replay buffer
 

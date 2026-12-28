@@ -106,3 +106,44 @@ def test_paper_variant_rejects_replay():
 def test_exact_probability_is_the_default():
     assert train.CONFIG["FORWARD_DIST"] == "geometric"
     assert GFlowNet(TinyPolicy(), device="cpu").forward_dist == "geometric"
+
+
+def fill(buffer, rewards, add="add"):
+    for i, r in enumerate(rewards):
+        getattr(buffer, add)(None, [i], [r], None, None, None)
+
+
+def test_prioritized_sampling_prefers_high_reward():
+    buffer = ReplayBuffer(1000)
+    fill(buffer, [0.0] * 98 + [10.0, 90.0])
+    drawn = [b[2][0] for b in buffer.sample(4000, "prioritized")]
+    assert 0.46 < sum(r > 0 for r in drawn) / 4000 < 0.56
+    assert drawn.count(90.0) > 5 * drawn.count(10.0)
+
+
+def test_prioritized_sampling_without_any_reward():
+    buffer = ReplayBuffer(10)
+    fill(buffer, [0.0] * 3)
+    assert len(buffer.sample(5, "prioritized")) == 5
+
+
+def test_demos_survive_eviction_and_follow_demo_fraction():
+    buffer = ReplayBuffer(5)
+    fill(buffer, [99.0], "add_demo")
+    assert buffer.sample(2, demo_fraction=0.25)  # usable before any experience
+    fill(buffer, [0.0] * 50)
+    share = sum(b[2][0] == 99.0 for b in buffer.sample(4000, demo_fraction=0.25)) / 4000
+    assert len(buffer) == 6 and 0.21 < share < 0.29
+
+
+def test_preloaded_demo_matches_environment():
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
+    import revalidate_task179 as R
+    env, model, _, _ = R.build("geometric", hidden=8)
+    _, moves, goal = R.grids_and_moves()
+    demos = R.shortest_solutions(moves, goal, 6)
+    buffer = ReplayBuffer(10)
+    train.preload_demos(model, env, buffer, demos + [[0, 4]], R.OPTIONS)  # last one is wrong
+    assert [d[1] for d in buffer.demos] == demos
+    # -1: submitting leaves the grid unchanged, which detect_cycle counts as a repeat
+    assert buffer.demos[0][2][0] == pytest.approx(10 * 15 * 0.9 ** 3 - 1, rel=1e-4)

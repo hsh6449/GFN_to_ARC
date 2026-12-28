@@ -118,7 +118,8 @@ class GFlowNet(nn.Module):
             back_probs_s = back_probs_s.unsqueeze(0)
         return back_probs_s
 
-    def sample_states(self, s0, info=None, return_log=True, batch_size=128, use_selection=False):
+    def sample_states(self, s0, info=None, return_log=True, batch_size=128, use_selection=False, actions_to_follow=None):
+        """Roll out the policy, or follow `actions_to_follow` (e.g. a demonstration) if given."""
         if self.env is None:
             raise ValueError("Environment is not set. Please call set_env() before using this method.")
 
@@ -160,7 +161,10 @@ class GFlowNet(nn.Module):
 
                 if log is not None:
                     log.policy_states.append(s.clone())
-                fwd_prob_s = self.logit_to_pf(probs[:, :l])
+                if actions_to_follow is None:
+                    fwd_prob_s = self.logit_to_pf(probs[:, :l])
+                else:
+                    fwd_prob_s = self.logit_to_pf(probs[:, :l], sample=False, action=actions_to_follow[iter - 1])
                 back_probs_s = self.logit_to_pb(probs[:, l:])
 
                 actions = {
@@ -185,7 +189,8 @@ class GFlowNet(nn.Module):
             if return_log:
                 log.log(s=s.clone(), probs=fwd_prob_s, back_probs=back_probs_s, actions=self.ac, tstate=states, rewards=rewards, done=is_done)
 
-            if (iter >= self.max_length) or is_done.all():
+            if (iter >= self.max_length) or is_done.all() or (
+                    actions_to_follow is not None and iter >= len(actions_to_follow)):
                 break
 
         return s, log if return_log else s

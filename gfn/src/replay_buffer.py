@@ -10,6 +10,29 @@ class ReplayBuffer:
         self.priorities = deque(maxlen=capacity)
         self.device = device
         self.capacity = capacity
+        self.demos = []  # Preloaded trajectories; never evicted
+
+    def add_demo(self, state, action, reward, log_prob, back_prob, traj):
+        """Add a known-good trajectory that stays in the buffer for the whole run."""
+        self.demos.append((state, action, reward, log_prob, back_prob, traj))
+
+    def sample(self, batch_size: int, strategy: str = "uniform", demo_fraction: float = 0.0):
+        """
+        Sample stored trajectories. Each draw comes from the demonstrations with
+        probability `demo_fraction`, otherwise from collected experience:
+        "uniform", or "prioritized" (half high-reward trajectories, half uniform).
+        """
+        rewarded = [i for i, r in enumerate(self.priorities) if r > 0] if strategy == "prioritized" else []
+        batch = []
+        for _ in range(batch_size):
+            if self.demos and (not self.buffer or random.random() < demo_fraction):
+                batch.append(random.choice(self.demos))
+            elif rewarded and random.random() < 0.5:
+                weights = [self.priorities[i] for i in rewarded]
+                batch.append(self.buffer[random.choices(rewarded, weights)[0]])
+            else:
+                batch.append(random.choice(self.buffer))
+        return batch
 
     def add(self, state, action, reward, log_prob, back_prob, traj):
         """Add a new experience tuple to the buffer."""
@@ -52,4 +75,4 @@ class ReplayBuffer:
         return len(self.buffer) >= min_samples
 
     def __len__(self):
-        return len(self.buffer)
+        return len(self.buffer) + len(self.demos)
